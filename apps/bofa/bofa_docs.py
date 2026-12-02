@@ -47,6 +47,7 @@ from paperpull_core.run_reporting import (NEW_LIST_NOTE, NOTHING_OPENED, NOTHING
                                           after_sign_in, lists_what_it_saved, not_signed_in, report_run_result)
 
 import argparse
+import hashlib
 import logging
 import random
 import re
@@ -55,12 +56,13 @@ import textwrap
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
-from paperpull_core import delivery, doc_types, identity, receipt_pdf, scope
+from paperpull_core import delivery, doc_types, identity, intake, pdf_reader, receipt_pdf, scope, shared_folder
 from paperpull_core import browser as browser_launcher
 import bofa_site as site
-from paperpull_core.models import State
+from paperpull_core.characters import whole_characters
+from paperpull_core.models import State, ValidationResult
 from paperpull_core.keys import account_component as _account_component
 from paperpull_core.keys import told_apart as _told_apart
 from paperpull_core.words import shape_tree, words_for, write_shaped
@@ -72,6 +74,75 @@ from storage import ensure_owner, PROJECT_DIR, set_filename_owner
 log = logging.getLogger("bofa_docs")
 
 DONE_STATES = {State.COMPLETED.value, State.NO_RECEIPT_AVAILABLE.value}
+
+IDENTITY_UNCHECKED = "The statement's day and account could not be checked in its text"
+_COMBINED_PERIOD = re.compile(r"for (.+) to (.+)", re.I)
+_ACCOUNT_NUMBER = re.compile(r"Account number:\s*([0-9](?:[ -]*[0-9]){11})", re.I)
+_ACCOUNT_TAIL = re.compile(r"\s[-\u2013\u2014]\s*([0-9]{4})$")
+
+
+class CombinedStatement(NamedTuple):
+    date: str
+    tails: frozenset[str]
+    digest: str
+
+
+def _account_tail(label: str) -> str:
+    match = _ACCOUNT_TAIL.search(label)
+    return match[1] if match else ""
+
+
+def _combined_statement(data: bytes) -> Optional[CombinedStatement]:
+    if not data:
+        return None
+    try:
+        pages = [whole_characters(text) for text in pdf_reader.page_texts(data)]
+    except pdf_reader.Unread:
+        return None
+    if not pages:
+        return None
+    lines = [[" ".join(line.split()) for line in page.splitlines() if line.strip()] for page in pages]
+    cover = lines[0]
+    headings = [i for i, line in enumerate(cover) if line.casefold() == "your combined statement"]
+    if not headings:
+        return None
+    end = ""
+    i = headings[0] + 1
+    if len(headings) == 1 and i < len(cover):
+        period = _COMBINED_PERIOD.fullmatch(cover[i])
+        if period:
+            start, close = (site.parse_date(part) for part in period.groups())
+            if start and close and start <= close:
+                end = close
+
+    # The cover's account table and transfer entries aren't account sections.
+    # On a section page the number and its "Your ..." heading are in the header.
+    numbers = set()
+    for page in lines[1:]:
+        header = page[:6]
+        found = [m for line in header if (m := _ACCOUNT_NUMBER.fullmatch(line))]
+        if len(found) == 1 and any(line.casefold().startswith("your ") for line in header):
+            numbers.add(re.sub(r"\D", "", found[0][1]))
+    tails = frozenset(n[-4:] for n in numbers)
+    if len(tails) != len(numbers):
+        tails = frozenset()
+    # Compare every page's text, not the PDF bytes (metadata can differ) or
+    # the cover alone. An unreadable page prevents treating two copies as one.
+    digest = ""
+    if all(lines):
+        text = "\f".join(" ".join(page) for page in lines)
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return CombinedStatement(end, tails, digest)
+
+
+def _read_held_pdf(value: str, folder: Path) -> Optional[bytes]:
+    path = renaming.held_document(value, [folder])
+    if path is None or (shared_folder.on_server() and shared_folder.leads_out(path)):
+        return None
+    try:
+        return shared_folder.read_plain(path, intake.DOCUMENT_BYTES)
+    except (OSError, ValueError):
+        return None
 
 
 def ask(prompt: str) -> str:
@@ -116,6 +187,8 @@ class Document:
         self.pdf_path = kw.get("pdf_path", "")
         self.pdf_size = kw.get("pdf_size", "")
         self.pdf_pages = kw.get("pdf_pages", "")
+        self.combined_digest = kw.get("combined_digest", "")
+        self.combined_with = kw.get("combined_with", "")
         self.notes = kw.get("notes", "")
         self.discovered_at = kw.get("discovered_at", now_iso())
 
@@ -613,6 +686,74 @@ class App:
                     if 0 <= j < len(mine) and mine[j].date != doc.date]
         return same_day, near
 
+    def _combined_keys(self, doc: Document, combined: CombinedStatement) -> set[str]:
+        if combined.date != doc.date or len(combined.tails) < 2:
+            return set()
+        found = {}
+        for key, row in self.discovery.data.items():
+            if row.get("date") != doc.date or row.get("category") != doc.category:
+                continue
+            tail = _account_tail(row.get("account") or "")
+            if tail not in combined.tails:
+                continue
+            ref = row.get("account_ref")
+            if tail in found or not (row.get("document_id") and ref):
+                return set()
+            found[tail] = key, ref
+        keys = {key for key, _ in found.values()}
+        refs = {ref for _, ref in found.values()}
+        return keys if found.keys() == combined.tails and len(refs) == len(keys) and doc.key in keys else set()
+
+    def _file_combined(self, doc: Document, data: bytes, combined: CombinedStatement) -> bool:
+        keys = self._combined_keys(doc, combined)
+        if not keys or len(data) < self.config["min_pdf_bytes"]:
+            return False
+        for key in sorted(keys) if combined.digest else ():
+            saved = self.progress.get(key) or {}
+            if not (saved.get("downloaded_ok") is True
+                    and saved.get("combined_digest") == combined.digest):
+                continue
+            held = _read_held_pdf(saved.get("pdf_path", ""), self.paths.statements)
+            if held is None or _combined_statement(held) != combined:
+                continue
+            if key != doc.key:
+                doc.combined_with = key
+                doc.downloaded_ok = True
+                self._record(doc, State.COMPLETED)
+                self._write_row(doc, "Covered by a combined statement", "Completed")
+            print("  Already filed as a combined statement.")
+            return True
+
+        summary = "Combined Statement"
+        filename = build_pdf_filename(doc.date, summary, "", record=doc)
+        path = unique_path(self.paths.statements, filename, self.config["max_path_length"],
+                           distinguisher=doc.document_id[-6:])
+        if not delivery.place(data, path, journal=self.journal).ok:
+            return False
+        result = receipt_pdf.validate_pdf(path, self.config["min_pdf_bytes"])
+        if not result.ok:
+            self._to_review(doc, path, f"PDF validation failed: {result.reason}")
+            self.stats["validation_failures"] += 1
+            return True
+        doc.summary = summary
+        doc.combined_digest = combined.digest
+        self._filed(doc, path, result)
+        return True
+
+    def _recheck_review(self, doc: Document) -> bool:
+        rec = self.progress.get(doc.key) or {}
+        if (rec.get("state") != State.NEEDS_MANUAL_REVIEW.value
+                or rec.get("notes") != IDENTITY_UNCHECKED
+                or not doc.document_id or rec.get("document_id") != doc.document_id
+                or not doc.account_ref or rec.get("account_ref") != doc.account_ref
+                or not _account_tail(doc.account)):
+            return False
+        data = _read_held_pdf(rec.get("pdf_path", ""), self.paths.manual_review)
+        if data is None:
+            return False
+        combined = _combined_statement(data)
+        return combined is not None and self._file_combined(doc, data, combined)
+
     def _to_review(self, doc: Document, path: Path, note: str, wrong: bool = False) -> None:
         """Keep a statement for a person in Manual Review, never filed."""
         quarantine = unique_path(self.paths.manual_review, path.name,
@@ -634,6 +775,8 @@ class App:
         for i, doc in enumerate(docs, 1):
             print(f"\n[{i}/{len(docs)}] {doc.date or '(no date)'}  "
                   f"{doc.category}  {doc.summary}")
+            if not (dry_run or getattr(self.args, "redownload", False)) and self._recheck_review(doc):
+                continue
             if self._already_done(doc):
                 print("  Already downloaded and verified - skipping.")
                 self.stats["skipped_completed"] += 1
@@ -722,8 +865,13 @@ class App:
             print("  nothing was asked for. A Discover first lists it again.")
             return
         strict = bool(self.config.get("refuse_wrong_documents", False))
+        combined = _combined_statement(data) if _account_tail(doc.account) else None
+        why = ""
         if named_day and named_day != doc.date:
             why = "the bank named the file for another day than its statement"
+        elif combined and combined.date and combined.date != doc.date:
+            why = "the combined statement ends on another day"
+        if why:
             if not strict:
                 # Kept for a person to look at, never filed. The list's day
                 # and the file's may be two days the bank keeps for one
@@ -741,11 +889,13 @@ class App:
             print("  Not filed, because %s.%s" % (
                 why, "" if strict else " It is in Manual Review."))
             return
+        if combined is not None and self._file_combined(doc, data, combined):
+            return
         # Staged, checked against this statement and every other account's
         # of its day, and only then put in place (paperpull_core.delivery).
         # Then checked by its day against its own account's either side
         # (_rivals).
-        expect = self._identity(doc)
+        expect = self._identity(doc) if combined is None else None
         same_day, near = self._rivals(doc)
         got = delivery.place(data, out_path, expect=expect, rivals=same_day,
                              journal=self.journal, strict=strict)
@@ -788,8 +938,7 @@ class App:
                                 "day or account better than its own", wrong=True)
                 return
             if verdict != identity.VERIFIED:
-                self._to_review(doc, out_path, "The statement's day and account could not "
-                                "be checked in its text")
+                self._to_review(doc, out_path, IDENTITY_UNCHECKED)
                 return
         if not saved:
             self._record(doc, State.FAILED,
@@ -821,6 +970,10 @@ class App:
             print(f"  !! Validation failed ({result.reason}); moved to Manual Review.")
             return
 
+        self._filed(doc, out_path, result)
+
+    def _filed(self, doc: Document, out_path: Path, result: ValidationResult) -> None:
+        doc.pdf_path, doc.pdf_filename = str(out_path), out_path.name
         doc.pdf_size, doc.pdf_pages = result.size_bytes, result.page_count
         doc.downloaded_ok = True   # done for good, even if the file is deleted later
         self._record(doc, State.COMPLETED)
@@ -901,8 +1054,9 @@ class App:
             print(f"\n  {rec.get('date', d.date)}  {rec.get('category', d.category)}")
             print(f"    Title:  {rec.get('title', d.title)[:70]}")
             print(f"    State:  {state}   [{rec.get('confidence', '')}]")
-            print(f"    PDF:    {rec.get('pdf_filename', '(none)')}"
-                  f"  ({rec.get('pdf_size', '?')} bytes, {rec.get('pdf_pages', '?')} pages)")
+            saved = (self.progress.get(rec["combined_with"]) or rec) if rec.get("combined_with") else rec
+            print(f"    PDF:    {saved.get('pdf_filename', '(none)')}"
+                  f"  ({saved.get('pdf_size', '?')} bytes, {saved.get('pdf_pages', '?')} pages)")
             # A Download again that saved nothing kept the saved copy's
             # record as it was, so it is said here (paperpull_core.saved_copy).
             if saved_copy.tried(self, d.key):
@@ -945,7 +1099,7 @@ class App:
         Nothing is asked of the provider here (#43, #49). A preview unless
         --apply is given."""
         self.stats["mode"] = "rename"
-        renaming.run_for(self, apply_changes=bool(getattr(self.args, "apply", False)))
+        renaming.run_for(self, apply_changes=bool(getattr(self.args, "apply", False)), as_saved=("summary",))
 
     def cmd_verify(self):
         self.stats["mode"] = "verify"

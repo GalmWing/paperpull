@@ -28,13 +28,10 @@ call of its own, one account and one year at a time, and draws a Download
 PDF link for each statement under its Statements heading. The app reloads that page, keeps the list
 call the page makes, and asks every account's statements the same way from
 inside the page, year by year, at a person's pace, and reloads the page
-again only when what it heard is five minutes old, in a long run. When the
-first list marks every account as selected but the request names none of
-them, the app reads using the distinct account values in the list. It
-finishes only if each account that was asked for is selected on its own
-in a reply or has statements that name it exactly. A reply with statements
-that do not name the account asked for stops the run, including when the
-list is read again for a download. A reload
+again only when what it heard is five minutes old, in a long run. If the
+first response marks every account as selected but the request matches
+none of them, the app asks for each account separately and stops if it
+cannot confirm the results. A reload
 leaves the Statements heading shut, with no link drawn under it, so before
 it downloads, the app opens that heading. It learns the form of the page's
 own Download PDF links and asks for each statement at its own address in
@@ -44,13 +41,15 @@ learns the call the page makes for that PDF instead. It keeps nothing the
 press brought, asks that call once more for the same statement to be sure
 it answers with a PDF, and then asks each statement with its own call.
 
-A statement is filed only when its text names its own day and account
-better than any statement it could be taken for, the other accounts'
-statements of that day and its own account's either side of it. Anything
-else goes to `Manual Review`, a file the bank names for another day than
-its statement among them, and is never filed. Anything on the page that does not fit what the recordings
-showed stops the run, with a failure file that says what, rather than a
-guess.
+A standalone statement is filed only when its text names its own day and
+account better than any statement it could be taken for, the other
+accounts' statements of that day and its own account's either side of it.
+For combined statements, the app checks the closing date and the account
+numbers in each section. If several entries return the same verified
+statement, the app files one PDF and marks those entries complete.
+Unverified PDFs go to `Manual Review`; Pilot and full runs can recheck
+eligible copies without downloading them again. An unfamiliar statements
+list stops the run and writes a failure report.
 
 A statement whose PDF the bank answers with a 401, a 403 or a redirect off
 its site has its account's list read again. A list refused too means you

@@ -6,11 +6,13 @@ kept at all. Login says a session is signed in only when the list answered.
 The one press is the Statements heading, when the page leaves it shut, and
 paperpull_core.pressing.click is the stand-in's own here (standin_bank.press).
 Every value is invented."""
+from io import BytesIO
 import json
 import sys
 from pathlib import Path
 
 import pytest
+from pypdf import PdfReader, PdfWriter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -55,6 +57,73 @@ def statement_pdf(row, account=None, day=None):
     return testkit.text_pdf(["Bank of America", account or row.get("accountDisplayName", ""),
                              "Statement for the period ending %s %d, %s" % (month, int(d), y),
                              "Page 1 of 4"])
+
+
+def combined_statement_pdf(row, period_end=None, include_savings=True,
+                           activity="Invented savings activity"):
+    """A synthetic cover followed by account sections, composed from text pages."""
+    end = period_end or row["date"]
+    y, m, d = end.split("-")
+    month = ("January February March April May June July August September October "
+             "November December").split()[int(m) - 1]
+    pages = [
+        testkit.text_pdf(["Your combined statement",
+                          "for December 19, 2025 to %s %d, %s" % (month, int(d), y),
+                          "Your accounts",
+                          "Regular Checking  0000 0000 1111",
+                          "Regular Savings  0000 0000 2222"]),
+        testkit.text_pdf(["Account number: 0000 0000 1111",
+                          "Page 2 of 3",
+                          "Your Invented Checking",
+                          "Statement for the period ending January 15, 2026",
+                          "Invented checking activity"]),
+    ]
+    if include_savings:
+        pages.append(testkit.text_pdf(["Account number: 0000 0000 2222",
+                                       "Page 3 of 3",
+                                       "Your Invented Savings",
+                                       "Statement for the period ending January 15, 2026",
+                                       activity]))
+    else:
+        pages.append(testkit.text_pdf(["Transfers",
+                                       "Page 3 of 3",
+                                       "Invented transfer activity without an account section"]))
+
+    writer = PdfWriter()
+    for data in pages:
+        writer.add_page(PdfReader(BytesIO(data)).pages[0])
+    writer.add_metadata({"/Title": "Invented response %s" % row["docId"],
+                         "/Subject": "Synthetic statement metadata %s" % row["docId"]})
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue().ljust(4000, b" ")
+
+
+def combined_rows(bank, monkeypatch, *, period_end=None, include_savings=True):
+    """Give the stand-in two same-day synthetic rows for distinct accounts."""
+    checking = dict(sb.ACCOUNTS[0], accountDisplayName="Regular Checking - 1111")
+    savings = dict(sb.ACCOUNTS[1], accountDisplayName="Regular Savings - 2222")
+    accounts = [checking, savings]
+    rows = [sb.row("DOC000000000101", checking, "2026-01-15"),
+            sb.row("DOC000000000201", savings, "2026-01-15")]
+    listed = {
+        (checking[sb.KEY], "2026"): [rows[0]],
+        (checking[sb.KEY], "2025"): [],
+        (savings[sb.KEY], "2026"): [rows[1]],
+        (savings[sb.KEY], "2025"): [],
+    }
+    monkeypatch.setattr(sb, "ACCOUNTS", accounts)
+    monkeypatch.setattr(sb, "STATEMENTS", listed)
+    bank.listed = sb.answer(rows, accounts)
+    bank.later_accounts = accounts
+    bank.answer_list = lambda body: list(listed.get((body.get(sb.KEY), body.get("year")), []))
+    bank.pdf_maker = lambda row: combined_statement_pdf(
+        row, period_end=period_end, include_savings=include_savings)
+    return rows
+
+
+def pdf_page_text(data):
+    return [page.extract_text() or "" for page in PdfReader(BytesIO(data)).pages]
 
 
 @pytest.fixture
@@ -117,20 +186,13 @@ def test_discover_lists_every_accounts_statements(tmp_path, bank, capsys):
     no_presses(bank)
 
 
-@pytest.mark.parametrize("reply", ["both accounts", "an unmarked row", "only empty years"])
-def test_discover_does_not_finish_with_unconfirmed_accounts(tmp_path, bank, reply):
+def test_discover_does_not_finish_when_one_account_returns_only_empty_lists(tmp_path, bank):
     combined_list(bank)
     original = bank.answer_list
     alpha, bravo = (a[sb.KEY] for a in sb.ACCOUNTS)
 
     def answer(body):
-        if body[sb.KEY] == alpha:
-            return original(body)
-        if reply == "both accounts":
-            return bank.listed["documentList"]
-        if reply == "an unmarked row":
-            return [{k: v for k, v in row.items() if k != sb.KEY} for row in original(body)]
-        return []
+        return [] if body[sb.KEY] == bravo else original(body)
 
     bank.answer_list = answer
     assert run(tmp_path, "--discover") == ("exit", 0)
@@ -186,21 +248,6 @@ def test_with_no_browser_open_discover_says_to_sign_in_first(tmp_path, monkeypat
 
 # -- Pilot and the identity check ------------------------------------------------
 
-def test_pilot_after_a_combined_list_files_the_right_statements_for_both_accounts(tmp_path, bank):
-    combined_list(bank)
-    assert run(tmp_path, "--pilot") == 0
-    known = records(tmp_path, "discovery.json")
-    expected = {(account_ref, row["docId"]) for (account_ref, _), rows in sb.STATEMENTS.items()
-                for row in rows}
-    assert {(r["account_ref"], r["document_id"]) for r in known.values()} == expected
-    done = records(tmp_path)
-    assert {(r["account_ref"], r["document_id"]) for r in done.values()
-            if r["downloaded_ok"] and r["state"] == "Completed"} == expected
-    assert sorted(bank.pdfs) == sorted(sb.LINK_BASE + doc_id for _, doc_id in expected)
-    assert len(list((tmp_path / "out" / "Statements").glob("*.pdf"))) == len(expected)
-    no_presses(bank)
-
-
 def test_download_stops_if_the_scoped_list_no_longer_confirms_its_rows(tmp_path, bank, capsys):
     combined_list(bank)
     original = bank.answer_list
@@ -233,6 +280,116 @@ def test_pilot_files_each_statement_that_names_its_own_day_and_account(tmp_path,
     assert sorted(bank.pdfs) == sorted(sb.LINK_BASE + d for d in (
         "DOC000000000091", "DOC000000000101", "DOC000000000102", "DOC000000000201"))
     no_presses(bank)
+
+
+def test_pilot_after_an_unscoped_list_files_one_combined_statement_for_both_accounts(
+        tmp_path, bank, monkeypatch, capsys):
+    rows = combined_rows(bank, monkeypatch)
+    combined_list(bank)
+    first, second = (bank.pdf_maker(row) for row in rows)
+    assert first != second
+    assert pdf_page_text(first) == pdf_page_text(second)
+
+    assert run(tmp_path, "--pilot", "--start-date", "2026-01-15",
+               "--end-date", "2026-01-15") == 0
+    assert sorted(bank.pdfs) == sorted(sb.LINK_BASE + row["docId"] for row in rows)
+
+    (statement,) = (tmp_path / "out" / "Statements").glob("*.pdf")
+    assert statement.name == "2026-01-15 Bank of America Combined Statement.pdf"
+    assert statement.read_bytes() in (first, second)
+
+    progress = records(tmp_path)
+    assert len(progress) == 2
+    assert {(r["account_ref"], r["document_id"]) for r in progress.values()} == {
+        (row[sb.KEY], row["docId"]) for row in rows}
+    assert all(r["state"] == "Completed" and r["downloaded_ok"] for r in progress.values())
+    owners = [(key, rec) for key, rec in progress.items() if rec["pdf_path"]]
+    assert len(owners) == 1
+    owner_key, owner = owners[0]
+    secondary = next(rec for rec in progress.values() if not rec["pdf_path"])
+    assert owner["pdf_filename"] == statement.name
+    assert secondary["pdf_filename"] == ""
+    assert secondary["combined_with"] == owner_key
+    assert not list((tmp_path / "out" / "Manual Review").glob("*.pdf"))
+    assert result(capsys.readouterr().out)["manual_review"] == 0
+
+
+def test_pilot_keeps_distinct_combined_statements_for_the_same_date(tmp_path, bank, monkeypatch):
+    rows = combined_rows(bank, monkeypatch)
+    bank.pdf_maker = lambda row: combined_statement_pdf(
+        row, activity="Invented deposit" if row["docId"] == rows[0]["docId"] else "Invented withdrawal")
+    assert run(tmp_path, "--pilot", "--start-date", "2026-01-15", "--end-date", "2026-01-15") == 0
+    done = records(tmp_path)
+    assert len(done) == 2 and all(r["downloaded_ok"] and not r["combined_with"] for r in done.values())
+    assert len(list((tmp_path / "out" / "Statements").glob("*.pdf"))) == 2
+
+
+@pytest.mark.parametrize(("period_end", "include_savings"), [
+    ("2026-01-14", True),
+    (None, False),
+], ids=["wrong-period-end", "account-on-cover-but-no-section"])
+def test_pilot_keeps_an_unverifiable_combined_statement_only_for_review(
+        tmp_path, bank, monkeypatch, period_end, include_savings):
+    rows = combined_rows(bank, monkeypatch, period_end=period_end,
+                         include_savings=include_savings)
+    run(tmp_path, "--pilot", "--start-date", "2026-01-15", "--end-date", "2026-01-15")
+
+    assert sorted(bank.pdfs) == sorted(sb.LINK_BASE + row["docId"] for row in rows)
+    progress = records(tmp_path)
+    assert len(progress) == 2
+    assert all(r["state"] == "Needs Manual Review" and not r["downloaded_ok"]
+               for r in progress.values())
+    assert not list((tmp_path / "out" / "Statements").glob("*.pdf"))
+    manual = tmp_path / "out" / "Manual Review"
+    assert list(manual.glob("*.pdf"))
+    assert all(path.parent == manual for path in (tmp_path / "out").rglob("*.pdf"))
+
+
+def test_pilot_files_existing_combined_review_copies_without_requesting_pdfs(
+        tmp_path, bank, monkeypatch):
+    rows = combined_rows(bank, monkeypatch)
+    flags = ("--start-date", "2026-01-15", "--end-date", "2026-01-15")
+    assert run(tmp_path, "--discover", *flags) == 0
+    assert not bank.pdfs and not bank.pdf_calls
+    discovered = records(tmp_path, "discovery.json")
+    assert len(discovered) == 2
+    rows_by_id = {row["docId"]: row for row in rows}
+
+    manual = tmp_path / "out" / "Manual Review"
+    assert manual.is_dir()
+    progress = {}
+    review_copies = {}
+    old_note = "The statement's day and account could not be checked in its text"
+    for key, listed in discovered.items():
+        row = rows_by_id[listed["document_id"]]
+        filename = "%s Bank of America %s.pdf" % (listed["date"], listed["summary"])
+        path = manual / filename
+        data = bank.pdf_maker(row)
+        path.write_bytes(data)
+        review_copies[path] = data
+        progress[key] = dict(
+            listed, state="Needs Manual Review", notes=old_note, downloaded_ok=False,
+            pdf_path=str(path), pdf_filename=filename, pdf_size=len(data), pdf_pages=3,
+        )
+        assert progress[key]["document_id"] == listed["document_id"]
+        assert progress[key]["account_ref"] == listed["account_ref"]
+    (tmp_path / "out" / "progress.json").write_text(json.dumps(progress), encoding="utf-8")
+    assert not bank.pdfs and not bank.pdf_calls
+
+    assert run(tmp_path, "--pilot", *flags) == 0
+    assert not bank.pdfs and not bank.pdf_calls
+    completed = records(tmp_path)
+    assert len(completed) == 2
+    assert all(r["state"] == "Completed" and r["downloaded_ok"] for r in completed.values())
+    owners = [(key, rec) for key, rec in completed.items() if rec["pdf_path"]]
+    assert len(owners) == 1
+    owner_key, owner = owners[0]
+    secondary = next(rec for rec in completed.values() if not rec["pdf_path"])
+    assert "Combined Statement" in owner["pdf_filename"]
+    assert secondary["pdf_filename"] == ""
+    assert secondary["combined_with"] == owner_key
+    assert len(list((tmp_path / "out" / "Statements").glob("*.pdf"))) == 1
+    assert {path: path.read_bytes() for path in review_copies} == review_copies
 
 
 def test_pilot_on_a_page_whose_reload_shuts_the_statements_heading_files_its_statements(
