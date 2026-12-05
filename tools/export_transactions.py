@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import csv
+import importlib.util
 import io
 import json
 import os
@@ -921,6 +922,31 @@ def _index_rows(path: Path) -> List[dict]:
         return [read_stored_row(r) for r in csv.DictReader(fh)]
 
 
+def _statement_reader(provider: str):
+    """Match an optional shipped reader using its provider's existing AppSpec."""
+    bundle = _CORE.parent / "templates" / "apps"
+    apps = bundle if bundle.is_dir() else _CORE.parent / "apps"
+    matches = []
+    for path in apps.glob("*/statement_export.py"):
+        storage = path.with_name("storage.py")
+        if any(p.resolve() != p for p in (path, storage)):
+            raise RuntimeError("A shipped statement reader or its spec is a link.")
+        source = shared_folder.read_text(storage, "utf-8", limit=64 * 1024)
+        name = re.search(r"""^\s*provider\s*=\s*(['"])(.*?)\1""", source, re.M)
+        if name and name[2].casefold() == provider.casefold():
+            matches.append(path)
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise RuntimeError(f"More than one statement reader matches {provider}.")
+    spec = importlib.util.spec_from_file_location("paperpull_statement_export", matches[0])
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load the statement reader for {provider}.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class Cache:
     def __init__(self, root: Path):
         self.path = root / CACHE_NAME
@@ -935,15 +961,16 @@ class Cache:
             self.data = {}
         self.dirty = False
 
-    def key(self, p: Path) -> str:
+    def key(self, p: Path, variant: str = "") -> str:
         st = p.stat()
-        return f"{p}|{st.st_size}|{int(st.st_mtime)}"
+        stamp = st.st_mtime_ns if variant else int(st.st_mtime)
+        return f"{p}|{st.st_size}|{stamp}{variant}"
 
-    def get(self, p: Path):
-        return self.data.get(self.key(p))
+    def get(self, p: Path, variant: str = ""):
+        return self.data.get(self.key(p, variant))
 
-    def put(self, p: Path, value) -> None:
-        self.data[self.key(p)] = value
+    def put(self, p: Path, value, variant: str = "") -> None:
+        self.data[self.key(p, variant)] = value
         self.dirty = True
 
     def save(self) -> None:
@@ -979,55 +1006,73 @@ def export(root: Path, out: Optional[Path] = None, provider: Optional[str] = Non
     txn_rows: List[dict] = []
     stmt_rows: List[dict] = []
     per_provider: Dict[str, int] = {}
-    read = missing = 0
+    read = missing = cached = 0
     for prov, index in indexes:
-        for row in _index_rows(index):
+        reader = _statement_reader(prov)
+        index_rows = _index_rows(index)
+        reader_key = f"|{prov.casefold()!r}:{reader.CACHE_VERSION}" if reader else ""
+        candidates = reader.filed_rows(index, index_rows) if reader else ((row, "", "") for row in index_rows)
+        read_errors = (pdf_reader.Unread, OSError, ValueError) if reader else (Exception,)
+        for row, context, problem in candidates:
             p = pdf_path(index, row)
             if not shared_folder.file_there(p):
                 missing += 1
                 continue
-            parsed = cache.get(p)
+            doc_date = (row.get("Document Date") or "").strip() or None
+            variant = f"{reader_key}:{context!r}:{doc_date!r}" if reader else ""
+            parsed = ({"transactions": [], "sum": 0.0, "status": f"could not verify, {problem}"}
+                      if problem else cache.get(p, variant))
             if parsed is None:
-                refused = False
+                keep = True
                 try:
-                    parsed = parse_statement(pdf_lines(p), (row.get("Document Date") or "").strip() or None)
-                except Exception as e:
+                    lines = pdf_lines(p)
+                    if reader:
+                        parsed = reader.parse_lines(lines, doc_date, context,
+                                                    parse_statement=parse_statement, parse_date=parse_date,
+                                                    parse_amount=parse_amount_token,
+                                                    dates_outside_period=dates_outside_period)
+                    else:
+                        parsed = parse_statement(lines, doc_date)
+                except read_errors as e:
                     # A PDF refused for a limit is said in full, since its
                     # words name the limit, and is read again by the next
                     # export rather than kept, so raising the limit is
                     # enough to have it read.
                     refused = getattr(e, "kind", "") == pdf_reader.OVER_LIMIT
-                    said = (str(e) if refused else
-                            "could not read, %s" % (str(e).splitlines() or [""])[0][:80])
-                    parsed = {"period_start": None, "period_end": None, "beginning": None, "ending": None,
-                              "transactions": [], "status": said, "sum": 0.0}
-                if not refused:
-                    cache.put(p, parsed)
+                    keep = not refused and reader is None
+                    prefix = "could not verify" if reader else "could not read"
+                    said = str(e) if refused else f"{prefix}, {(str(e).splitlines() or [''])[0][:80]}"
+                    parsed = {"transactions": [], "status": said, "sum": 0.0}
+                if keep:
+                    cache.put(p, parsed, variant)
                 read += 1
                 if read % 25 == 0:
                     log(f"  read {read} statement(s)...")
-            # The summary is what names the file, "Statement - FREEDOM
-            # (...1234)", "Costco Anywhere Visa Monthly Statement", and is
-            # the one of the two that says which account. The title is
-            # often just "Statement" or carries the date.
-            account = row.get("Document Summary") or row.get("Document Title") or ""
-            if row.get("Account Holder"):
-                account = f"{row['Account Holder']}, {account}" if account else row["Account Holder"]
-            stmt_date = row.get("Document Date") or parsed.get("period_end") or ""
+            elif not problem:
+                cached += 1
             name = statement_name(index, p)
-            reconciled = parsed["status"].startswith("reconciled")
-            for t in parsed["transactions"]:
-                txn_rows.append({"Provider": prov, "Account": account, "Date": t["date"],
-                                 "Description": t["description"], "Amount": t.get("amount"),
-                                 "Balance": t.get("balance"), "Statement Date": stmt_date,
-                                 "Statement": name, "Reconciled": "yes" if reconciled else "no"})
-            stmt_rows.append({"Provider": prov, "Account": account, "Statement Date": stmt_date,
-                              "Statement": name, "Period Start": parsed.get("period_start"),
-                              "Period End": parsed.get("period_end"),
-                              "Beginning Balance": parsed.get("beginning"), "Ending Balance": parsed.get("ending"),
-                              "Transactions": len(parsed["transactions"]), "Sum of Amounts": parsed.get("sum"),
-                              "Status": parsed["status"]})
-            per_provider[prov] = per_provider.get(prov, 0) + len(parsed["transactions"])
+            for section in parsed if isinstance(parsed, list) else [parsed]:
+                # The summary is what names the file, "Statement - FREEDOM
+                # (...1234)", "Costco Anywhere Visa Monthly Statement", and is
+                # the one of the two that says which account. The title is
+                # often just "Statement" or carries the date.
+                account = section.get("account") or row.get("Document Summary") or row.get("Document Title") or ""
+                if row.get("Account Holder"):
+                    account = f"{row['Account Holder']}, {account}" if account else row["Account Holder"]
+                stmt_date = row.get("Document Date") or section.get("period_end") or ""
+                reconciled = section["status"].startswith("reconciled")
+                for t in section["transactions"]:
+                    txn_rows.append({"Provider": prov, "Account": account, "Date": t["date"],
+                                     "Description": t["description"], "Amount": t.get("amount"),
+                                     "Balance": t.get("balance"), "Statement Date": stmt_date,
+                                     "Statement": name, "Reconciled": "yes" if reconciled else "no"})
+                stmt_rows.append({"Provider": prov, "Account": account, "Statement Date": stmt_date,
+                                  "Statement": name, "Period Start": section.get("period_start"),
+                                  "Period End": section.get("period_end"),
+                                  "Beginning Balance": section.get("beginning"), "Ending Balance": section.get("ending"),
+                                  "Transactions": len(section["transactions"]), "Sum of Amounts": section.get("sum"),
+                                  "Status": section["status"]})
+                per_provider[prov] = per_provider.get(prov, 0) + len(section["transactions"])
     cache.save()
     txn_rows.sort(key=lambda r: (r["Date"] or "", r["Provider"], r["Statement"]), reverse=True)
     stmt_rows.sort(key=lambda r: (r["Statement Date"] or "", r["Provider"]), reverse=True)
@@ -1061,7 +1106,7 @@ def export(root: Path, out: Optional[Path] = None, provider: Optional[str] = Non
     reconciled = sum(1 for s in stmt_rows if s["Status"].startswith("reconciled"))
     return {"path": written, "format": "csv" if as_csv else "xlsx", "transactions": len(txn_rows),
             "statements": len(stmt_rows), "reconciled": reconciled, "providers": per_provider,
-            "read": read, "cached": len(stmt_rows) - read, "missing": missing,
+            "read": read, "cached": cached, "missing": missing,
             "openpyxl_missing": not have_openpyxl,
             "written_at": datetime.now().isoformat(timespec="seconds")}
 

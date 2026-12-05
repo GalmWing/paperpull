@@ -51,6 +51,13 @@ Unverified PDFs go to `Manual Review`; Pilot and full runs can recheck
 eligible copies without downloading them again. An unfamiliar statements
 list stops the run and writes a failure report.
 
+**Bank transactions** exports the filed combined statements, including in
+**All statement providers**. It skips copies in Manual Review. The
+[statement reader](statement_export.py) pairs each account-number line with
+its **Account summary** heading and checks that account's transaction totals
+against the summary. If it cannot identify the account sections, the PDF
+appears on the **Statements** sheet as unverified.
+
 A statement whose PDF the bank answers with a 401, a 403 or a redirect off
 its site has its account's list read again. A list refused too means you
 are signed out, and the run stops. A list that does not answer, holds a
