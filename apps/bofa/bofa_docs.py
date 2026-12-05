@@ -66,7 +66,6 @@ from paperpull_core.models import State, ValidationResult
 from paperpull_core.keys import account_component as _account_component
 from paperpull_core.keys import told_apart as _told_apart
 from paperpull_core.words import shape_tree, words_for, write_shaped
-from statement_export import is_combined_statement_heading, statement_account_numbers
 from storage import (CsvFile, DOCUMENT_INDEX_COLUMNS, JsonStore, Paths,
                      atomic_write_text, build_pdf_filename, load_config,
                      now_iso, sanitize_component, unique_path)
@@ -78,6 +77,7 @@ DONE_STATES = {State.COMPLETED.value, State.NO_RECEIPT_AVAILABLE.value}
 
 IDENTITY_UNCHECKED = "The statement's day and account could not be checked in its text"
 _COMBINED_PERIOD = re.compile(r"for (.+) to (.+)", re.I)
+_ACCOUNT_NUMBER = re.compile(r"Account number:\s*([0-9](?:[ -]*[0-9]){11})", re.I)
 _ACCOUNT_TAIL = re.compile(r"\s[-\u2013\u2014]\s*([0-9]{4})$")
 
 
@@ -103,7 +103,7 @@ def _combined_statement(data: bytes) -> Optional[CombinedStatement]:
         return None
     lines = [[" ".join(line.split()) for line in page.splitlines() if line.strip()] for page in pages]
     cover = lines[0]
-    headings = [i for i, line in enumerate(cover) if is_combined_statement_heading(line)]
+    headings = [i for i, line in enumerate(cover) if line.casefold() == "your combined statement"]
     if not headings:
         return None
     end = ""
@@ -120,7 +120,7 @@ def _combined_statement(data: bytes) -> Optional[CombinedStatement]:
     numbers = set()
     for page in lines[1:]:
         header = page[:6]
-        found = statement_account_numbers(header)
+        found = [re.sub(r"\D", "", match[1]) for line in header if (match := _ACCOUNT_NUMBER.fullmatch(line))]
         if len(found) == 1 and any(line.casefold().startswith("your ") for line in header):
             numbers.add(found[0])
     tails = frozenset(n[-4:] for n in numbers)

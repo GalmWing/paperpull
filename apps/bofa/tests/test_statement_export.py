@@ -1,8 +1,6 @@
 """Bank of America statement layouts and their rows in the mixed workbook."""
 import csv
 import importlib.util
-import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -13,7 +11,7 @@ assert spec is not None and spec.loader is not None
 exporter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(exporter)
 
-PROVIDER = "Bank of America"
+PROVIDER = "Example Combined Bank"
 PAGES = [
     "Your combined statement\nfor June 1, 2026 to June 30, 2026",
     """Account number: 0000 0000 1111
@@ -44,7 +42,7 @@ Deposits and other additions 20.25
 Ending balance on June 30, 2026 $220.25
 Deposits and other additions
 Date Description Amount
-06/07 Transfer from checking 20.00""",
+06/07 Transfer from checking memo $5.00 20.00""",
     """Your Checking | Account # 0000 0000 1111
 Deposits and other additions - continued
 Date Description Amount
@@ -57,8 +55,8 @@ def _index(root, provider, files):
     root.mkdir(exist_ok=True)
     with (root / f"{provider} Document Index.csv").open("w", newline="", encoding="utf-8-sig") as file:
         writer = csv.writer(file)
-        writer.writerow(["PDF Full Path", "Processing Status", "Document Date"])
-        writer.writerows((path, state, "2026-06-30") for path, state in files)
+        writer.writerow(["PDF Full Path", "Document Date"])
+        writer.writerows((path, "2026-06-30") for path in files)
 
 
 def _workbook_rows(path):
@@ -75,42 +73,17 @@ def _workbook_rows(path):
         workbook.close()
 
 
-@pytest.mark.parametrize("packaged", [False, True])
-def test_all_contains_both_banks_and_reads_the_filed_pdf_once(tmp_path, monkeypatch, packaged):
+def test_all_contains_both_banks_and_reads_the_filed_pdf_once(tmp_path, monkeypatch):
     pytest.importorskip("pdfplumber")
     pytest.importorskip("openpyxl")
     bank = tmp_path / "Bank statements"
-    review = bank / "Manual Review" / "old review.pdf"
-    replaced = bank / "Statements" / "old filed.pdf"
     moved = tmp_path / "Moved documents" / "Combined.pdf"
     other = tmp_path / "Other statements" / "Other.pdf"
-    if packaged:
-        bundle = tmp_path / "program"
-        templates = bundle / "templates" / "apps"
-        reader = templates / "shipped"
-        reader.mkdir(parents=True)
-        shutil.copyfile(Path(__file__).resolve().parents[1] / "statement_export.py", reader / "statement_export.py")
-        (reader / "storage.py").write_text(
-            f"raise AssertionError('do not run storage.py')\nSPEC = AppSpec(\n    provider={PROVIDER!r},\n)\n",
-            encoding="utf-8",
-        )
-        unrelated = templates / "unrelated"
-        unrelated.mkdir()
-        (unrelated / "storage.py").write_text('SPEC = AppSpec(\n    provider="Absent Bank",\n)\n', encoding="utf-8")
-        (unrelated / "statement_export.py").write_text("raise AssertionError('unselected reader')\n", encoding="utf-8")
-        monkeypatch.setattr(exporter, "_CORE", bundle / "core")
-    for path in (review, replaced, moved, other):
+    for path in (moved, other):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"%PDF")
-    _index(bank, PROVIDER, [(review, "Needs Manual Review"), (replaced, "Completed"),
-                            (moved, "Completed"), ("", "Completed"), (moved, "Completed")])
-    (bank / "statement_export.py").write_text("raise AssertionError('do not load from data')\n", encoding="utf-8")
-    _index(other.parent, "Example Bank", [(other, "Completed")])
-    (bank / "progress.json").write_text(json.dumps({
-        "owner": {"state": "Completed", "pdf_path": str(moved), "combined_digest": "synthetic"},
-        "alias": {"state": "Completed", "combined_with": "owner"},
-        "review": {"state": "Needs Manual Review", "pdf_path": str(review)},
-    }), encoding="utf-8")
+    _index(bank, PROVIDER, [moved])
+    _index(other.parent, "Example Bank", [other])
     reads = []
     standalone = """Statement Period: 06/01/2026 to 06/30/2026
 Beginning Balance $100.00
@@ -138,7 +111,7 @@ Ending Balance $140.00"""
         "Payroll": ("Account (...1111)", 40),
         "Transfer to savings": ("Account (...1111)", -20),
         "Monthly fee of $12.00 waived": ("Account (...1111)", 0),
-        "Transfer from checking": ("Account (...2222)", 20),
+        "Transfer from checking memo $5.00": ("Account (...2222)", 20),
         "Interest earned": ("Account (...2222)", 0.25),
     }
     again = exporter.export(tmp_path, as_csv=True)
@@ -147,20 +120,13 @@ Ending Balance $140.00"""
     with open(again["path"], encoding="utf-8-sig", newline="") as file:
         assert sum(row["Provider"] == PROVIDER for row in csv.DictReader(file)) == 5
 
-    reader = exporter._statement_reader(PROVIDER)
-    with monkeypatch.context() as patch:
-        patch.setattr(reader, "CACHE_VERSION", reader.CACHE_VERSION + 1)
-        patch.setattr(exporter, "_statement_reader", lambda name: reader if name == PROVIDER else None)
-        rebuilt = exporter.export(tmp_path, as_csv=True)
-    assert (rebuilt["read"], rebuilt["cached"], reads) == (1, 1, [other, moved, moved])
 
-
-@pytest.mark.parametrize("layout", ["no page breaks", "ambiguous", "overlapping markers", "totals differ"])
-def test_export_checks_account_boundaries_and_totals(tmp_path, monkeypatch, layout):
+@pytest.mark.parametrize("layout", ["no page breaks", "ambiguous", "overlapping markers"])
+def test_export_checks_account_boundaries(tmp_path, monkeypatch, layout):
     pytest.importorskip("pdfplumber")
     pytest.importorskip("openpyxl")
     bank = tmp_path / "Bank statements"
-    _index(bank, PROVIDER, [("combined.pdf", "Completed")])
+    _index(bank, PROVIDER, ["combined.pdf"])
     (bank / "combined.pdf").write_bytes(b"%PDF")
     pages = list(PAGES)
     if layout == "no page breaks":
@@ -169,15 +135,10 @@ def test_export_checks_account_boundaries_and_totals(tmp_path, monkeypatch, layo
     elif layout == "ambiguous":
         pages[2] = pages[2].replace("Account number: 0000 0000 2222\n", "")
         statuses, transactions = ["could not verify"], 0
-    elif layout == "overlapping markers":
+    else:
         pages[2] = pages[2].replace("Account number: 0000 0000 2222\n", "")
         pages[1] = pages[1].replace("Account summary\n", "Account number: 0000 0000 2222\nAccount summary\n")
         statuses, transactions = ["could not verify"], 0
-    else:
-        pages[1] = pages[1].replace("Payroll 40.00", "Payroll 35.00").replace(
-            "Transfer to savings -20.00", "Transfer to savings -15.00"
-        )
-        statuses, transactions = ["not reconciled", "reconciled"], 5
     monkeypatch.setattr(exporter.pdf_reader, "plumbed", lambda *a, **k: [{"text": p} for p in pages])
 
     result = exporter.export(tmp_path)

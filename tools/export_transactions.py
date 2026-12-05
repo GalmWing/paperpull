@@ -41,7 +41,6 @@ from __future__ import annotations
 import argparse
 import bisect
 import csv
-import importlib.util
 import io
 import json
 import os
@@ -68,7 +67,7 @@ except ImportError as e:
 
 INDEX_SUFFIX = " Document Index.csv"
 CACHE_NAME = ".transactions-cache.json"
-CACHE_VERSION = 9      # 2: the index date drives the year, #29. 3: split decimals, empty brackets, #32. 4: sidebar bleed, neighbor descriptions. 5: dates checked against the period. 6: credits signed by their heading, #32. 7: scattered lines rebuilt, #32. 8: rebuilt by touching characters, not bands of height, #32. 9: a longer piece of a scattered row rebuilt with it, #32
+CACHE_VERSION = 11     # Combined statements cache separate account results.
 
 # -- shapes -----------------------------------------------------------------------
 _MON = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
@@ -204,13 +203,25 @@ def split_trailing_amounts(text: str) -> Tuple[str, List[Optional[float]], List[
     return " ".join(tokens), amounts, raw
 
 
-def transaction_line(line: str) -> Optional[dict]:
+def transaction_line(line: str, *, single_amount: bool = False) -> Optional[dict]:
     """A date at the start, at least one amount at the end, something in
     between. Returns the raw pieces, or None."""
     m = DATE_AT_START.match(line)
     if not m:
         return None
     rest = line[m.end():].strip()
+    if single_amount:
+        # The column header identifies a single posted amount. Any earlier
+        # number belongs to the description, including a waived fee.
+        parts = rest.rsplit(None, 1)
+        if len(parts) != 2:
+            return None
+        desc, token = parts
+        amount = 0.0 if ZERO_TOKEN.fullmatch(token) else parse_amount_token(token)
+        if amount is None:
+            return None
+        return {"date_text": m[1], "description": " ".join(desc.split()),
+                "amounts": [amount or 0.0], "tokens": [token]}
     # a second date (posting date) right after the first is common on cards
     m2 = DATE_AT_START.match(rest)
     if m2:
@@ -345,11 +356,12 @@ def _is_summary_line(desc: str) -> bool:
 
 
 def read_transactions(lines: List[str], year_hint: Optional[int] = None,
-                      period_end: Optional[Tuple[int, int]] = None) -> List[dict]:
+                      period_end: Optional[Tuple[int, int]] = None, *,
+                      single_amount: bool = False) -> List[dict]:
     """Every line that has the shape of a transaction, with its line index."""
     out = []
     for i, line in enumerate(lines):
-        t = transaction_line(line)
+        t = transaction_line(line, single_amount=single_amount)
         if not t:
             continue
         if not t["description"]:
@@ -508,7 +520,8 @@ def _reconcile(txns: List[dict], begins: List[float], ends: List[float]) -> dict
     return out
 
 
-def parse_statement(lines: List[str], doc_date: Optional[str] = None) -> dict:
+def parse_statement(lines: List[str], doc_date: Optional[str] = None, *,
+                    period: Optional[Tuple[str, str]] = None, single_amount: bool = False) -> dict:
     """Everything the export needs from one statement's text lines.
 
     `doc_date` is the statement date the app recorded in its index when it
@@ -525,7 +538,7 @@ def parse_statement(lines: List[str], doc_date: Optional[str] = None) -> dict:
     summary up front, the whole statement is one section and every printed
     balance is a candidate.
     """
-    start, end = find_period(lines)
+    start, end = period if period is not None else find_period(lines)
     note = ""
     anchor = end
     if doc_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", doc_date):
@@ -534,7 +547,7 @@ def parse_statement(lines: List[str], doc_date: Optional[str] = None) -> dict:
         anchor = doc_date
     year_hint = int(anchor[:4]) if anchor else None
     end_ym = (int(anchor[:4]), int(anchor[5:7])) if anchor else None
-    txns = read_transactions(lines, year_hint, end_ym)
+    txns = read_transactions(lines, year_hint, end_ym, single_amount=single_amount)
     credits = credit_rows(lines)
     for t in txns:
         t["under_credits"] = t["line"] in credits
@@ -922,29 +935,40 @@ def _index_rows(path: Path) -> List[dict]:
         return [read_stored_row(r) for r in csv.DictReader(fh)]
 
 
-def _statement_reader(provider: str):
-    """Match an optional shipped reader using its provider's existing AppSpec."""
-    bundle = _CORE.parent / "templates" / "apps"
-    apps = bundle if bundle.is_dir() else _CORE.parent / "apps"
-    matches = []
-    for path in apps.glob("*/statement_export.py"):
-        storage = path.with_name("storage.py")
-        if any(p.resolve() != p for p in (path, storage)):
-            raise RuntimeError("A shipped statement reader or its spec is a link.")
-        source = shared_folder.read_text(storage, "utf-8", limit=64 * 1024)
-        name = re.search(r"""^\s*provider\s*=\s*(['"])(.*?)\1""", source, re.M)
-        if name and name[2].casefold() == provider.casefold():
-            matches.append(path)
-    if not matches:
-        return None
-    if len(matches) != 1:
-        raise RuntimeError(f"More than one statement reader matches {provider}.")
-    spec = importlib.util.spec_from_file_location("paperpull_statement_export", matches[0])
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load the statement reader for {provider}.")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+_ACCOUNT_NUMBER = re.compile(r"account number:\s*([0-9][0-9 -]*[0-9])", re.I)
+
+
+def _statement_sections(lines: List[str], doc_date: Optional[str]) -> List[dict]:
+    """Split a combined layout before reconciling the individual accounts."""
+    cover = [i for i, line in enumerate(lines) if line.strip().casefold() == "your combined statement"]
+    if not cover:
+        return [parse_statement(lines, doc_date)]
+    lines = [line.strip() for line in lines]
+    accounts = [(i, re.sub(r"\D", "", m[1])[-4:]) for i, line in enumerate(lines)
+                if (m := _ACCOUNT_NUMBER.fullmatch(line))]
+    summaries = [i for i, line in enumerate(lines) if line.casefold() == "account summary"]
+    stops = [i for i, _ in accounts[1:]] + [len(lines)]
+    sections = list(zip(accounts, summaries, stops))
+    if (len(cover) != 1 or len(accounts) < 2 or len(accounts) != len(summaries)
+            or len({tail for _, tail in accounts if len(tail) == 4}) != len(accounts)
+            or any(not cover[0] < i < summary < min(stop, i + 10) for (i, _), summary, stop in sections)):
+        return [{"transactions": [], "sum": 0.0, "status": "could not verify, the account boundaries were unclear"}]
+    label = lines[cover[0] + 1]
+    period = "Statement period " + label[4:] if label.casefold().startswith("for ") else label
+    start, end = find_period([period])
+    if not start or not end or _days(start) > _days(end):
+        return [{"transactions": [], "sum": 0.0, "status": "could not verify, the statement period was unclear"}]
+    results = []
+    for (_, tail), summary, stop in sections:
+        account = lines[summary + 1:stop]
+        single_amount = any(re.fullmatch(r"date\s+(?:transaction\s+)?description\s+amount", line, re.I)
+                            for line in account)
+        result = parse_statement(account, period=(start, end), single_amount=single_amount)
+        result["account"] = f"Account (...{tail})"
+        if doc_date and doc_date != end:
+            result["status"] = "could not verify, the account period disagrees with the index date"
+        results.append(result)
+    return results
 
 
 class Cache:
@@ -961,16 +985,15 @@ class Cache:
             self.data = {}
         self.dirty = False
 
-    def key(self, p: Path, variant: str = "") -> str:
+    def key(self, p: Path) -> str:
         st = p.stat()
-        stamp = st.st_mtime_ns if variant else int(st.st_mtime)
-        return f"{p}|{st.st_size}|{stamp}{variant}"
+        return f"{p}|{st.st_size}|{int(st.st_mtime)}"
 
-    def get(self, p: Path, variant: str = ""):
-        return self.data.get(self.key(p, variant))
+    def get(self, p: Path):
+        return self.data.get(self.key(p))
 
-    def put(self, p: Path, value, variant: str = "") -> None:
-        self.data[self.key(p, variant)] = value
+    def put(self, p: Path, value) -> None:
+        self.data[self.key(p)] = value
         self.dirty = True
 
     def save(self) -> None:
@@ -1008,71 +1031,57 @@ def export(root: Path, out: Optional[Path] = None, provider: Optional[str] = Non
     per_provider: Dict[str, int] = {}
     read = missing = cached = 0
     for prov, index in indexes:
-        reader = _statement_reader(prov)
-        index_rows = _index_rows(index)
-        reader_key = f"|{prov.casefold()!r}:{reader.CACHE_VERSION}" if reader else ""
-        candidates = reader.filed_rows(index, index_rows) if reader else ((row, "", "") for row in index_rows)
-        read_errors = (pdf_reader.Unread, OSError, ValueError) if reader else (Exception,)
-        for row, context, problem in candidates:
+        for row in _index_rows(index):
             p = pdf_path(index, row)
             if not shared_folder.file_there(p):
                 missing += 1
                 continue
             doc_date = (row.get("Document Date") or "").strip() or None
-            variant = f"{reader_key}:{context!r}:{doc_date!r}" if reader else ""
-            parsed = ({"transactions": [], "sum": 0.0, "status": f"could not verify, {problem}"}
-                      if problem else cache.get(p, variant))
-            if parsed is None:
-                keep = True
+            sections = cache.get(p)
+            if sections is None:
+                refused = False
                 try:
-                    lines = pdf_lines(p)
-                    if reader:
-                        parsed = reader.parse_lines(lines, doc_date, context,
-                                                    parse_statement=parse_statement, parse_date=parse_date,
-                                                    parse_amount=parse_amount_token,
-                                                    dates_outside_period=dates_outside_period)
-                    else:
-                        parsed = parse_statement(lines, doc_date)
-                except read_errors as e:
+                    sections = _statement_sections(pdf_lines(p), doc_date)
+                except Exception as e:
                     # A PDF refused for a limit is said in full, since its
                     # words name the limit, and is read again by the next
                     # export rather than kept, so raising the limit is
                     # enough to have it read.
                     refused = getattr(e, "kind", "") == pdf_reader.OVER_LIMIT
-                    keep = not refused and reader is None
-                    prefix = "could not verify" if reader else "could not read"
-                    said = str(e) if refused else f"{prefix}, {(str(e).splitlines() or [''])[0][:80]}"
-                    parsed = {"transactions": [], "status": said, "sum": 0.0}
-                if keep:
-                    cache.put(p, parsed, variant)
+                    said = str(e) if refused else f"could not read, {(str(e).splitlines() or [''])[0][:80]}"
+                    sections = [{"transactions": [], "status": said, "sum": 0.0}]
+                if not refused:
+                    cache.put(p, sections)
                 read += 1
                 if read % 25 == 0:
                     log(f"  read {read} statement(s)...")
-            elif not problem:
+            else:
                 cached += 1
             name = statement_name(index, p)
-            for section in parsed if isinstance(parsed, list) else [parsed]:
+            for parsed in sections:
                 # The summary is what names the file, "Statement - FREEDOM
                 # (...1234)", "Costco Anywhere Visa Monthly Statement", and is
                 # the one of the two that says which account. The title is
                 # often just "Statement" or carries the date.
-                account = section.get("account") or row.get("Document Summary") or row.get("Document Title") or ""
+                account = parsed.get("account") or row.get("Document Summary") or row.get("Document Title") or ""
                 if row.get("Account Holder"):
                     account = f"{row['Account Holder']}, {account}" if account else row["Account Holder"]
-                stmt_date = row.get("Document Date") or section.get("period_end") or ""
-                reconciled = section["status"].startswith("reconciled")
-                for t in section["transactions"]:
+                stmt_date = row.get("Document Date") or parsed.get("period_end") or ""
+                if parsed.get("account"):
+                    stmt_date = parsed.get("period_end") or stmt_date
+                reconciled = parsed["status"].startswith("reconciled")
+                for t in parsed["transactions"]:
                     txn_rows.append({"Provider": prov, "Account": account, "Date": t["date"],
                                      "Description": t["description"], "Amount": t.get("amount"),
                                      "Balance": t.get("balance"), "Statement Date": stmt_date,
                                      "Statement": name, "Reconciled": "yes" if reconciled else "no"})
                 stmt_rows.append({"Provider": prov, "Account": account, "Statement Date": stmt_date,
-                                  "Statement": name, "Period Start": section.get("period_start"),
-                                  "Period End": section.get("period_end"),
-                                  "Beginning Balance": section.get("beginning"), "Ending Balance": section.get("ending"),
-                                  "Transactions": len(section["transactions"]), "Sum of Amounts": section.get("sum"),
-                                  "Status": section["status"]})
-                per_provider[prov] = per_provider.get(prov, 0) + len(section["transactions"])
+                                  "Statement": name, "Period Start": parsed.get("period_start"),
+                                  "Period End": parsed.get("period_end"),
+                                  "Beginning Balance": parsed.get("beginning"), "Ending Balance": parsed.get("ending"),
+                                  "Transactions": len(parsed["transactions"]), "Sum of Amounts": parsed.get("sum"),
+                                  "Status": parsed["status"]})
+                per_provider[prov] = per_provider.get(prov, 0) + len(parsed["transactions"])
     cache.save()
     txn_rows.sort(key=lambda r: (r["Date"] or "", r["Provider"], r["Statement"]), reverse=True)
     stmt_rows.sort(key=lambda r: (r["Statement Date"] or "", r["Provider"]), reverse=True)

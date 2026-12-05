@@ -256,13 +256,11 @@ manager. If you'd rather leave nothing to chance, lock the password manager
 after you sign in, or let the browser save just that site's password
 instead.
 
-**Site-specific download behavior belongs in one file.** The provider's
-`*_site.py` holds its selectors, URLs and download quirks. The orchestrator
-uses shared code from `paperpull-core`. When a provider redesigns its site,
-the goal is to repair that one module without rewriting the download workflow
-or changing how documents get named, filed or tracked. Providers can also ship
-a separate, optional `statement_export.py` for
-[reading saved PDFs into spreadsheets](#the-transactions-inside-your-statements).
+**Everything a provider knows lives in one file.** `provider_site.py` holds
+every selector, URL and download quirk for that site. The orchestrator around
+it is the same in every app, and `paperpull-core` underneath it is
+shared. When a provider redesigns, the repair is one file, never a rewrite,
+and never a change to how documents get named, filed or tracked.
 
 ### What one run actually does
 
@@ -555,12 +553,12 @@ rebuilt from scratch each time, so edit a copy, not the original.
 ## The transactions inside your statements
 
 A statement archive holds PDFs, and the transactions are inside them.
-`tools/export_transactions.py` opens saved PDFs a statement archive's index
-knows about, reads them line by line, and by default keeps the lines that
-have the shape of a transaction, a date, a description and an amount.
-Providers can ship an optional [statement reader](docs/adding-a-provider.md#optional-statement-reader)
-for a layout that needs its own rules. When the statement prints a beginning
-and an ending balance, the transactions between them have to add up.
+`tools/export_transactions.py` opens each PDF a statement archive's index
+knows about, reads it line by line, and keeps the lines that have the shape
+of a transaction, a date, a description and an amount. Nothing in it is
+written for one bank. What makes it trustworthy is the statement itself.
+Every statement prints a beginning and an ending balance, and the
+transactions between them have to add up.
 
 ```
 python tools/export_transactions.py --root "C:\path\to\your\installs"

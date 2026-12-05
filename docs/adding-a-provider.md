@@ -176,20 +176,6 @@ Mark a folder `precreate=False` when the provider *can* route there but rarely
 does. It is then created only when a document actually lands in it, so an
 install never grows a folder it can never fill.
 
-#### Optional statement reader
-
-For a layout that needs its own parsing rules, ship `statement_export.py`
-beside `storage.py`. The exporter matches the provider name in the index
-filename to the quoted `provider` argument on its own line in the shipped
-`storage.py`. Providers without a matching reader use the default parser.
-
-`filed_rows` yields `(row, context, problem)` tuples. The context goes to
-`parse_lines` and into the cache key. A nonempty problem marks the statement
-as unverified without parsing it. `parse_lines` returns a list of statement
-results with `status` and `transactions`. Increase `CACHE_VERSION` when a
-parser change invalidates cached results. See the
-[export loop](../tools/export_transactions.py) for the arguments and row fields.
-
 ### 5. Implement the site layer
 
 Rewrite `*_site.py` to answer the three questions. At minimum the engine expects
